@@ -1,15 +1,21 @@
 package com.openmausbot.client
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.app.DownloadManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -22,8 +28,10 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
 
@@ -31,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var setupLayout: LinearLayout
     private lateinit var urlInput: EditText
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingPermissionRequest: PermissionRequest? = null
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -40,6 +49,15 @@ class MainActivity : AppCompatActivity() {
         } else null
         filePathCallback?.onReceiveValue(uris)
         filePathCallback = null
+    }
+
+    private val audioPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        pendingPermissionRequest?.let { req ->
+            if (granted) req.grant(req.resources) else req.deny()
+        }
+        pendingPermissionRequest = null
     }
 
     private val prefs by lazy { getSharedPreferences("omb_client", MODE_PRIVATE) }
@@ -55,11 +73,13 @@ class MainActivity : AppCompatActivity() {
 
         webView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#121212"))
+            isVerticalScrollBarEnabled = false
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
                 allowFileAccess = true
+                allowContentAccess = true
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 userAgentString = "$userAgentString OpenMausBotAndroid/1.0"
@@ -67,14 +87,46 @@ class MainActivity : AppCompatActivity() {
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
+            setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                try {
+                    val req = DownloadManager.Request(Uri.parse(url))
+                    req.setMimeType(mimeType)
+                    val cookies = CookieManager.getInstance().getCookie(url)
+                    if (!cookies.isNullOrEmpty()) req.addRequestHeader("Cookie", cookies)
+                    req.addRequestHeader("User-Agent", userAgent)
+                    req.setTitle(URLUtil.guessFileName(url, contentDisposition, mimeType))
+                    req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    req.setDestinationInExternalPublicDir(
+                        Environment.DIRECTORY_DOWNLOADS,
+                        URLUtil.guessFileName(url, contentDisposition, mimeType)
+                    )
+                    val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+                    dm.enqueue(req)
+                    Toast.makeText(this@MainActivity, "Скачивание начато...", Toast.LENGTH_SHORT).show()
+                } catch (_: Exception) {
+                    Toast.makeText(this@MainActivity, "Не удалось скачать файл", Toast.LENGTH_SHORT).show()
+                }
+            }
+
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val target = request?.url ?: return false
+                    val saved = prefs.getString("server_url", null) ?: return false
+                    val savedHost = Uri.parse(saved).host
+                    if (target.host != null && savedHost != null && target.host != savedHost) {
+                        startActivity(Intent(Intent.ACTION_VIEW, target))
+                        return true
+                    }
+                    return false
+                }
+
                 override fun onReceivedError(
                     view: WebView?,
                     request: WebResourceRequest?,
                     error: WebResourceError?
                 ) {
                     if (request?.isForMainFrame == true) {
-                        showSetup("Не удалось подключиться к серверу. Проверьте адрес или туннель.")
+                        showSetup("Нет связи с сервером. Введите актуальную ссылку:")
                     }
                 }
             }
@@ -87,29 +139,29 @@ class MainActivity : AppCompatActivity() {
                 ): Boolean {
                     this@MainActivity.filePathCallback?.onReceiveValue(null)
                     this@MainActivity.filePathCallback = filePathCallback
-                    val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                    val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         type = "*/*"
+                        putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "application/pdf", "*/*"))
                     }
-                    fileChooserLauncher.launch(intent)
+                    fileChooserLauncher.launch(Intent.createChooser(intent, "Выбрать фото или файл"))
                     return true
                 }
-            }
-        }
 
-        // Small floating button to change server URL anytime
-        val switchBtn = Button(this).apply {
-            text = "⚙"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#88222222"))
-            alpha = 0.65f
-            setOnClickListener { showUrlDialog() }
-        }
-        val btnParams = FrameLayout.LayoutParams(
-            dp(40), dp(40), Gravity.BOTTOM or Gravity.END
-        ).apply {
-            setMargins(0, 0, dp(12), dp(72))
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    request ?: return
+                    if (request.resources.contains(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) {
+                        if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                            request.grant(request.resources)
+                        } else {
+                            pendingPermissionRequest = request
+                            audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    } else {
+                        request.grant(request.resources)
+                    }
+                }
+            }
         }
 
         // Setup screen
@@ -129,7 +181,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val subtitle = TextView(this).apply {
-            text = "Введите публичную ссылку вашего сервера (или ссылку /pair#code=...)"
+            text = "Вставьте ссылку на ваш сервер (или ссылку /pair#code=...)"
             textSize = 14f
             setTextColor(Color.parseColor("#AAAAAA"))
             gravity = Gravity.CENTER
@@ -167,7 +219,6 @@ class MainActivity : AppCompatActivity() {
         setupLayout.addView(connectBtn, connectParams)
 
         root.addView(webView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        root.addView(switchBtn, btnParams)
         root.addView(setupLayout, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         setContentView(root)
@@ -202,7 +253,7 @@ class MainActivity : AppCompatActivity() {
             setSingleLine(true)
         }
         AlertDialog.Builder(this)
-            .setTitle("Адрес сервера OpenMausBot")
+            .setTitle("Сервер OpenMausBot")
             .setView(input)
             .setPositiveButton("Открыть") { _, _ ->
                 val raw = input.text.toString().trim()
@@ -221,8 +272,7 @@ class MainActivity : AppCompatActivity() {
         if (setupLayout.visibility == View.GONE && webView.canGoBack()) {
             webView.goBack()
         } else {
-            @Suppress("DEPRECATION")
-            super.onBackPressed()
+            showUrlDialog()
         }
     }
 
